@@ -1,0 +1,7 @@
+openai-whisper
+deep-translator
+edge-tts
+moviepy
+ffmpeg-python
+PySide6
+pyinstaller
