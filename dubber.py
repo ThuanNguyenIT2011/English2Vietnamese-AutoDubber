@@ -7,6 +7,7 @@ import logging
 import shutil
 import threading
 import traceback
+import concurrent.futures
 from pathlib import Path
 
 # pyrefly: ignore [missing-import]
@@ -29,6 +30,24 @@ import edge_tts
 from moviepy import VideoFileClip, AudioFileClip, CompositeAudioClip
 from moviepy.audio.fx.MultiplyVolume import MultiplyVolume
 import ffmpeg
+
+try:
+    from proglog import ProgressBarLogger
+    class UIProgressLogger(ProgressBarLogger):
+        def __init__(self, progress_cb):
+            super().__init__()
+            self.progress_cb = progress_cb
+            
+        def callback(self, **kw):
+            pass
+            
+        def bars_callback(self, bar, attr, value, old_value=None):
+            if bar == 't':
+                total = self.bars[bar].get('total', 0)
+                if total > 0:
+                    self.progress_cb(value / total)
+except ImportError:
+    UIProgressLogger = None
 
 def get_audio_duration(file_path):
     try:
@@ -128,35 +147,64 @@ async def generate_tts_for_segment(text, output_file, voice="vi-VN-NamMinhNeural
 async def generate_all_tts(segments, temp_dir, voice="vi-VN-NamMinhNeural", log_callback=None):
     if log_callback: log_callback(f"Starting TTS generation with voice '{voice}'...", 0.5)
     total = len(segments)
-    for i, seg in enumerate(segments):
+    
+    semaphore = asyncio.Semaphore(5)
+    
+    async def process_segment(i, seg):
         text = seg.get('translated_text', '').strip()
         output_file = os.path.join(temp_dir, f"raw_tts_{i}.mp3")
         seg['raw_audio_path'] = output_file
         
         if not text:
             if log_callback: log_callback(f"Skipping empty text for segment {i}.")
-        else:
-            try:
-                await generate_tts_for_segment(text, output_file, voice=voice)
-            except Exception as e:
-                if log_callback: log_callback(f"TTS Error for segment {i}: {e}")
+            return
+
+        retries = 0
+        max_retries = 5
+        backoff = 2
+        success = False
         
-        if (i + 1) % 10 == 0 or (i + 1) == total:
-            prog = 0.5 + (0.2 * ((i + 1) / total))
-            if log_callback: log_callback(f"Generated TTS for {i + 1}/{total} segments.", prog)
+        async with semaphore:
+            while retries < max_retries and not success:
+                try:
+                    await generate_tts_for_segment(text, output_file, voice=voice)
+                    success = True
+                except Exception as e:
+                    retries += 1
+                    if log_callback: log_callback(f"TTS Error for segment {i} (attempt {retries}/{max_retries}): {e}")
+                    if os.path.exists(output_file):
+                        try: os.remove(output_file)
+                        except: pass
+                    
+                    if retries < max_retries:
+                        await asyncio.sleep(backoff)
+                        backoff *= 2
+                    else:
+                        if log_callback: log_callback(f"Max TTS retries reached for segment {i}. Skipping.")
+
+    tasks = [process_segment(i, seg) for i, seg in enumerate(segments)]
+    
+    completed = 0
+    for task in asyncio.as_completed(tasks):
+        await task
+        completed += 1
+        if completed % 10 == 0 or completed == total:
+            prog = 0.5 + (0.2 * (completed / total))
+            if log_callback: log_callback(f"Generated TTS for {completed}/{total} segments.", prog)
 
 def sync_audio_segments(segments, temp_dir, log_callback=None):
     try:
         if log_callback: log_callback("Starting audio synchronization via FFmpeg...", 0.7)
         total = len(segments)
-        for i, seg in enumerate(segments):
+        
+        def process_sync(i, seg):
             start = seg['start']
             end = seg['end']
             allowed_duration = end - start
             
             input_file = seg.get('raw_audio_path')
-            if not input_file or not os.path.exists(input_file):
-                continue
+            if not input_file or not os.path.exists(input_file) or os.path.getsize(input_file) == 0:
+                return
                 
             output_file = os.path.join(temp_dir, f"sync_tts_{i}.mp3")
             seg['sync_audio_path'] = output_file
@@ -182,10 +230,16 @@ def sync_audio_segments(segments, temp_dir, log_callback=None):
                     shutil.copy(input_file, output_file)
             else:
                 shutil.copy(input_file, output_file)
-                
-            if (i + 1) % 10 == 0 or (i + 1) == total:
-                prog = 0.7 + (0.2 * ((i + 1) / total))
-                if log_callback: log_callback(f"Synchronized {i + 1}/{total} segments.", prog)
+        
+        completed = 0
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            futures = [executor.submit(process_sync, i, seg) for i, seg in enumerate(segments)]
+            for future in concurrent.futures.as_completed(futures):
+                future.result() # raise any exceptions
+                completed += 1
+                if completed % 10 == 0 or completed == total:
+                    prog = 0.7 + (0.2 * (completed / total))
+                    if log_callback: log_callback(f"Synchronized {completed}/{total} segments.", prog)
                 
         if log_callback: log_callback("Audio synchronization complete.", 0.9)
     except Exception as e:
@@ -199,30 +253,89 @@ def merge_audio_and_video(video_path, segments, output_path, log_callback=None):
         original_audio = video.audio
         
         if original_audio:
-            original_audio = original_audio.with_effects([MultiplyVolume(0.1)])
-        
-        audio_clips = []
-        if original_audio:
-            audio_clips.append(original_audio)
+            original_audio = original_audio.with_effects([MultiplyVolume(0.03)])
             
-        for seg in segments:
-            if 'sync_audio_path' in seg and os.path.exists(seg['sync_audio_path']):
-                clip = AudioFileClip(seg['sync_audio_path'])
-                clip = clip.with_start(seg['start'])
-                audio_clips.append(clip)
-                
-        final_audio = CompositeAudioClip(audio_clips)
-        final_video = video.with_audio(final_audio)
+        temp_dir = "temp_audio"
+        os.makedirs(temp_dir, exist_ok=True)
         
+        # Batch processing to prevent "Too many open files" limits
+        batch_size = 40
+        batched_audio_files = []
+        
+        for i in range(0, len(segments), batch_size):
+            batch_segments = segments[i:i+batch_size]
+            batch_clips = []
+            
+            for seg in batch_segments:
+                sync_path = seg.get('sync_audio_path')
+                if sync_path and os.path.exists(sync_path) and os.path.getsize(sync_path) > 0:
+                    try:
+                        clip = AudioFileClip(sync_path)
+                        clip = clip.with_start(seg['start'])
+                        batch_clips.append(clip)
+                    except Exception as e:
+                        if log_callback: log_callback(f"Warning: Failed to load audio clip {os.path.basename(sync_path)}: {e}")
+            
+            if batch_clips:
+                batch_composite = CompositeAudioClip(batch_clips)
+                batch_output = os.path.join(temp_dir, f"batch_audio_{i//batch_size}.m4a")
+                if log_callback: log_callback(f"Writing audio batch {i//batch_size + 1}...", 0.91)
+                batch_composite.write_audiofile(batch_output, codec="aac", logger=None)
+                batched_audio_files.append(batch_output)
+                
+                # Free file handles explicitly
+                for clip in batch_clips:
+                    clip.close()
+                batch_composite.close()
+        
+        final_audio_clips = []
+        if original_audio:
+            final_audio_clips.append(original_audio)
+            
+        for batched_file in batched_audio_files:
+            try:
+                clip = AudioFileClip(batched_file)
+                final_audio_clips.append(clip)
+            except Exception as e:
+                if log_callback: log_callback(f"Warning: Failed to load batched clip {os.path.basename(batched_file)}: {e}")
+                
+        final_audio = CompositeAudioClip(final_audio_clips) if final_audio_clips else original_audio
+        
+        if final_audio:
+            final_video = video.with_audio(final_audio)
+        else:
+            final_video = video
+            
         if log_callback: log_callback(f"Writing final video to {os.path.basename(output_path)}...", 0.95)
+        
+        # Setup UI Progress Logger if available
+        ui_logger = None
+        if UIProgressLogger and log_callback:
+            def moviepy_progress(prog):
+                log_callback(None, 0.95 + (0.05 * prog))
+            ui_logger = UIProgressLogger(moviepy_progress)
+            
         final_video.write_videofile(
             output_path, 
-            codec="libx264", 
+            codec="h264_videotoolbox", 
             audio_codec="aac", 
-            temp_audiofile="temp_final_audio.m4a", 
+            threads=os.cpu_count(),
+            temp_audiofile=os.path.join(temp_dir, "temp_final_audio.m4a"), 
             remove_temp=True,
-            logger=None
+            logger=ui_logger
         )
+        
+        # Cleanup clips to avoid holding file descriptors
+        for clip in final_audio_clips:
+            if clip is not original_audio:
+                clip.close()
+        if original_audio:
+            original_audio.close()
+        if final_audio and final_audio is not original_audio:
+            final_audio.close()
+        final_video.close()
+        video.close()
+        
         if log_callback: log_callback("Video merging complete.", 1.0)
     except Exception as e:
         if log_callback: log_callback(f"ERROR in merge_audio_and_video:\n{traceback.format_exc()}")
@@ -569,6 +682,20 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Success", "Video completely dubbed!")
         else:
             QMessageBox.critical(self, "Error", message)
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            reply = QMessageBox.question(self, 'Quit', 
+                                         'Dubbing is currently running. Are you sure you want to exit?',
+                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply == QMessageBox.Yes:
+                self.worker.terminate()
+                self.worker.wait()
+                event.accept()
+            else:
+                event.ignore()
+        else:
+            event.accept()
 
 if __name__ == "__main__":
     # Enable High DPI scaling (must be called before QApplication)
